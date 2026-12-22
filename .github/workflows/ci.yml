@@ -5,6 +5,8 @@ on:
   pull_request:
   release:
     types: [published]
+  # Actions tab > "Checks and release files" > Run workflow: runs the checks and installs the newest release again
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -74,3 +76,166 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" (Get-ChildItem dist\*.zip, dist\*.tar.gz, dist\SHA256SUMS.txt).FullName --clobber
+
+  # After every release: install it the way people do (the exact lines from README.md), on fresh Windows and Linux
+  # machines, both as a new install and as an update from the release before it, and check the result.
+  install-windows:
+    name: Windows ${{ matrix.how }} from the release
+    needs: release-files
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (needs.release-files.result == 'success' && !github.event.release.prerelease)) }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [install, update]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VD_GITHUB_TOKEN: ${{ github.token }}
+      VD_QUIET: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Which version should end up installed
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.release.tag_name }}'
+          if (-not $tag) { $tag = gh release view --repo $env:GITHUB_REPOSITORY --json tagName -q .tagName }
+          "VD_WANT=$($tag.TrimStart('v', 'V'))" >> $env:GITHUB_ENV
+          Write-Host "Expecting Video Downloader $($tag.TrimStart('v', 'V'))"
+          # yt-dlp, FFmpeg and Deno come from winget; without it, stand-ins let Video Downloader's own setup be tested
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Host '::warning::winget is not on this machine, so stand-ins are used for yt-dlp, FFmpeg and Deno'
+            $stub = Join-Path $env:RUNNER_TEMP 'stand-ins'; New-Item -ItemType Directory $stub -Force | Out-Null
+            foreach ($n in 'yt-dlp', 'ffmpeg', 'deno') { Set-Content (Join-Path $stub "$n.cmd") '@echo off' }
+            $stub >> $env:GITHUB_PATH
+          }
+      - name: Install the release before this one, then run "video-downloader update"
+        if: matrix.how == 'update'
+        shell: pwsh
+        run: |
+          $prev = gh release list --repo $env:GITHUB_REPOSITORY --exclude-drafts --exclude-pre-releases --limit 30 --json tagName -q '.[].tagName' |
+            Where-Object { $_.TrimStart('v', 'V') -ne $env:VD_WANT } | Select-Object -First 1
+          if (-not $prev) { Write-Host '::notice::There is no earlier release to update from.'; 'VD_SKIP=1' >> $env:GITHUB_ENV; exit 0 }
+          Write-Host "Installing the earlier release $prev first"
+          $dl = Join-Path $env:RUNNER_TEMP 'previous'
+          gh release download $prev --repo $env:GITHUB_REPOSITORY --pattern 'VideoDownloader-*.zip' --dir $dl
+          $zip = Get-ChildItem $dl -File | Where-Object { $_.Name -match '^VideoDownloader-[0-9.]+\.zip$' } | Select-Object -First 1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $dl 'x')
+          $inst = Get-ChildItem (Join-Path $dl 'x') -Filter Install.ps1 -Recurse -File | Select-Object -First 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File $inst.FullName -Quiet
+          if ($LASTEXITCODE) { throw "Installing $prev failed (exit code $LASTEXITCODE)" }
+          # something of yours that an update must keep
+          $data = Join-Path $env:LOCALAPPDATA 'VideoDownloader'
+          New-Item -ItemType Directory $data -Force | Out-Null
+          Set-Content (Join-Path $data 'ci-keep-me.txt') 'kept'
+          $bin = Join-Path $env:LOCALAPPDATA 'Programs\VideoDownloader\bin\video-downloader.cmd'
+          if (Test-Path $bin) {
+            Write-Host 'Running: video-downloader update'
+            cmd.exe /c "$bin" update
+          } else {
+            # (releases before 4.7 have no video-downloader command: people update them with the README line)
+            Write-Host 'This release has no video-downloader command; updating with the Quick install line instead'
+            $line = (Select-String -Path README.md -Pattern '^\s*powershell -c "' | Select-Object -First 1).Line.Trim()
+            Set-Content (Join-Path $env:RUNNER_TEMP 'quick.cmd') "@echo off`r`n$line`r`nexit /b %errorlevel%"
+            cmd.exe /c (Join-Path $env:RUNNER_TEMP 'quick.cmd')
+          }
+          if ($LASTEXITCODE) { throw "The update failed (exit code $LASTEXITCODE)" }
+      - name: Run the Quick install line from README.md
+        if: matrix.how == 'install'
+        shell: pwsh
+        run: |
+          $line = (Select-String -Path README.md -Pattern '^\s*powershell -c "' | Select-Object -First 1).Line.Trim()
+          if (-not $line) { throw 'README.md has no Quick install line for Windows' }
+          Write-Host "Running: $line"
+          # (as a .cmd file, so the line reaches Windows exactly as written in the README)
+          Set-Content (Join-Path $env:RUNNER_TEMP 'quick.cmd') "@echo off`r`n$line`r`nexit /b %errorlevel%"
+          cmd.exe /c (Join-Path $env:RUNNER_TEMP 'quick.cmd')
+          if ($LASTEXITCODE) { throw "The Quick install line failed (exit code $LASTEXITCODE)" }
+      - name: Check the installed copy
+        if: env.VD_SKIP != '1'
+        shell: pwsh
+        run: |
+          $want = $env:VD_WANT
+          $dest = Join-Path $env:LOCALAPPDATA 'Programs\VideoDownloader'
+          $bad = @()
+          $app = Join-Path $dest 'VideoDownloader.ps1'
+          $got = if ((Test-Path $app) -and ((Get-Content $app -Raw) -match "\`$AppVersion = '([0-9.]+)'")) { $Matches[1] } else { 'nothing' }
+          if ($got -ne $want) { $bad += "the installed version is $got, not $want" }
+          foreach ($f in 'Install.ps1', 'Uninstall.ps1', 'Guide.html', 'VideoDownloader.user.js', 'VideoDownloader.ico', 'bin\video-downloader.cmd') {
+            if (-not (Test-Path (Join-Path $dest $f))) { $bad += "missing $f" }
+          }
+          if ((Test-Path (Join-Path $dest 'Guide.html')) -and (Get-Content (Join-Path $dest 'Guide.html') -Raw).Contains('{{')) { $bad += 'the guide was not filled in' }
+          $out = (cmd.exe /c (Join-Path $dest 'bin\video-downloader.cmd') version) -join ' '
+          if ($out -notmatch [regex]::Escape("Video Downloader $want")) { $bad += "video-downloader version said: $out" }
+          $open = (Get-ItemProperty 'HKCU:\Software\Classes\ytdl\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+          if ("$open" -notlike '*VideoDownloader.ps1*') { $bad += 'ytdl:// links (the YouTube button) are not connected' }
+          $un = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoDownloader' -ErrorAction SilentlyContinue
+          if ($un.DisplayVersion -ne $want) { $bad += "Settings > Apps lists version $($un.DisplayVersion)" }
+          $programs = [Environment]::GetFolderPath('Programs')
+          foreach ($l in 'Video Downloader.lnk', 'Update Video Downloader.lnk') {
+            if (-not (Test-Path (Join-Path $programs $l))) { $bad += "no Start menu shortcut: $l" }
+          }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike '*VideoDownloader\bin*') { $bad += 'the video-downloader command is not on the PATH' }
+          if ('${{ matrix.how }}' -eq 'update' -and -not (Test-Path (Join-Path $env:LOCALAPPDATA 'VideoDownloader\ci-keep-me.txt'))) { $bad += 'the update deleted your data folder' }
+          if ($bad.Count) { $bad | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+          Write-Host "Video Downloader $want installed correctly ($('${{ matrix.how }}'))."
+
+  install-linux:
+    name: Linux ${{ matrix.how }} from the release
+    needs: release-files
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (needs.release-files.result == 'success' && !github.event.release.prerelease)) }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [install, update]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VD_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Which version should end up installed
+        run: |
+          tag='${{ github.event.release.tag_name }}'
+          [ -n "$tag" ] || tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          want=$(printf '%s' "$tag" | sed 's/^[vV]//')
+          echo "VD_WANT=$want" >> "$GITHUB_ENV"
+          echo "Expecting Video Downloader $want"
+      - name: Install the release before this one, then run "video-downloader update"
+        if: matrix.how == 'update'
+        run: |
+          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 30 --json tagName -q '.[].tagName' |
+            while read -r t; do [ "$(printf '%s' "$t" | sed 's/^[vV]//')" = "$VD_WANT" ] || { echo "$t"; break; }; done)
+          dl="$RUNNER_TEMP/previous"
+          if [ -z "$prev" ] || ! gh release download "$prev" --repo "$GITHUB_REPOSITORY" --pattern 'VideoDownloader-linux-*.tar.gz' --dir "$dl"; then
+            echo "::notice::There is no earlier Linux release to update from."; echo "VD_SKIP=1" >> "$GITHUB_ENV"; exit 0
+          fi
+          echo "Installing the earlier release $prev first"
+          mkdir "$dl/x" && tar -xzf "$dl"/VideoDownloader-linux-*.tar.gz -C "$dl/x"
+          sh "$(find "$dl/x" -name install.sh -type f | head -n 1)" </dev/null
+          mkdir -p "$HOME/.local/share/video-downloader" && echo kept > "$HOME/.local/share/video-downloader/ci-keep-me.txt"
+          if "$HOME/.local/bin/video-downloader" help 2>/dev/null | grep -q 'video-downloader update'; then
+            echo 'Running: video-downloader update'
+            "$HOME/.local/bin/video-downloader" update </dev/null
+          else
+            # (releases before 4.7 have no "update" command: people update them with the README line)
+            echo 'This release has no "video-downloader update"; updating with the Quick install line instead'
+            sh -c "$(grep -m 1 -E '^curl -fsSL .*install\.sh \| sh$' README.md)" </dev/null
+          fi
+      - name: Run the Quick install line from README.md
+        if: matrix.how == 'install'
+        run: |
+          line=$(grep -m 1 -E '^curl -fsSL .*install\.sh \| sh$' README.md)
+          [ -n "$line" ] || { echo '::error::README.md has no Quick install line for Linux'; exit 1; }
+          echo "Running: $line"
+          sh -c "$line" </dev/null
+      - name: Check the installed copy
+        if: env.VD_SKIP != '1'
+        run: |
+          bad=0
+          out=$("$HOME/.local/bin/video-downloader" version 2>&1) || true
+          case "$out" in *"Video Downloader $VD_WANT"*) ;; *) echo "::error::video-downloader version said: $out"; bad=1 ;; esac
+          [ -f "$HOME/.local/share/applications/video-downloader.desktop" ] || { echo '::error::no applications-menu entry'; bad=1; }
+          grep -q 'x-scheme-handler/ytdl' "$HOME/.local/share/applications/video-downloader-link.desktop" 2>/dev/null || { echo '::error::ytdl:// links (the YouTube button) are not connected'; bad=1; }
+          if [ '${{ matrix.how }}' = update ] && [ ! -f "$HOME/.local/share/video-downloader/ci-keep-me.txt" ]; then echo '::error::the update deleted your data folder'; bad=1; fi
+          [ "$bad" = 0 ] && echo "Video Downloader $VD_WANT installed correctly (${{ matrix.how }})."
+          exit "$bad"
