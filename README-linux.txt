@@ -44,6 +44,7 @@ FROM THE TERMINAL
   video-downloader LINK [LINK...]           download as video
   video-downloader --type audio LINK        audio only (also: phone, best,
                                             edit, playlist, shrink)
+  video-downloader --again LINK             download again, even if you have it
   video-downloader --resume                 continue paused downloads
   video-downloader update                   update everything (see UPDATE)
   video-downloader --update-now             update only yt-dlp and Deno
@@ -60,7 +61,14 @@ SIGN-IN (age-restricted or members-only videos)
   Settings > Network > "Where your sign-in comes from": pick the browser you
   are signed in to YouTube with (Firefox, Chrome, Chromium, Brave, Edge, Opera
   or Vivaldi). It is only used for YouTube links, and by default only when a
-  video needs it.
+  video needs it. For Instagram, TikTok, X and other sites that ask for a
+  sign-in, switch on "Also use it for other sites that ask for a sign-in".
+
+ALREADY DOWNLOADED?
+  Paste a whole list of links at once (one per line is fine). A video you
+  already have is asked about first (show it / download it again), and one
+  that is already waiting isn't added twice. In the terminal it is skipped;
+  add --again to download it anyway.
 
 PRIVACY
   Everything the app makes (settings, history, logs, half-done and finished

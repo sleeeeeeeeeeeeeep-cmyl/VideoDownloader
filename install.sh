@@ -10,6 +10,8 @@
 # it (settings, queue and history are kept) and updates yt-dlp and Deno; if you already have the newest version, only
 # yt-dlp and Deno are updated (VD_REINSTALL=1 installs it again anyway).
 # Remove it again with:  video-downloader --uninstall
+# For automated tests: VD_GITHUB_TOKEN is sent to GitHub's API (only there) so shared test machines aren't turned
+# away by GitHub's limit for anonymous requests. Not needed at home.
 #
 # Everything is inside main(), which is only called on the very last line: if the download of this script is cut
 # off half-way, nothing at all runs.
@@ -44,10 +46,17 @@ main() {
     fi
 
     # ---- otherwise download the newest Linux release and check it first
+    # (fetch URL FILE [HEADER])
     if command -v curl >/dev/null 2>&1; then
-        fetch() { curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$2" "$1"; }
+        fetch() {
+            if [ -n "${3:-}" ]; then curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "$3" -o "$2" "$1"
+            else curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$2" "$1"; fi
+        }
     elif command -v wget >/dev/null 2>&1; then
-        fetch() { wget -q --https-only -O "$2" "$1"; }
+        fetch() {
+            if [ -n "${3:-}" ]; then wget -q --https-only --header="$3" -O "$2" "$1"
+            else wget -q --https-only -O "$2" "$1"; fi
+        }
     else
         fail "curl or wget is needed to download Video Downloader."
     fi
@@ -62,7 +71,9 @@ main() {
     trap 'rm -rf "$work"' EXIT
     trap 'exit 130' INT TERM
     say "Finding the newest version of Video Downloader..."
-    fetch "https://api.github.com/repos/$REPO/releases/latest" "$work/release.json"
+    api_auth=""
+    if [ -n "${VD_GITHUB_TOKEN:-}" ]; then api_auth="Authorization: Bearer $VD_GITHUB_TOKEN"; fi
+    fetch "https://api.github.com/repos/$REPO/releases/latest" "$work/release.json" "$api_auth"
     tarball=$("$PY" -I -c '
 import json, re, sys
 names = [a["name"] for a in json.load(open(sys.argv[1])).get("assets", [])]

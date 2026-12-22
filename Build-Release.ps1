@@ -40,11 +40,27 @@ Copy-To -name 'extension-manifest.json' -dir $ext -as 'manifest.json'
 Copy-To -name 'VideoDownloader.user.js' -dir $ext -as 'content.js'
 Copy-To -name 'extension-icon.png' -dir $ext -as 'icon-128.png'
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+# ZipFile.CreateFromDirectory in Windows PowerShell 5.1 (.NET Framework) stores paths with "\", which macOS and many
+# Linux unzip tools turn into files literally named "VideoDownloader\files\Install.ps1". The ZIP standard says "/",
+# so every entry is added by hand with "/" (Windows reads both).
+function Write-ZipFromFolder([string]$folder, [string]$zipPath) {
+    $base = (Resolve-Path -LiteralPath $folder).ProviderPath.TrimEnd('\', '/')
+    $stream = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew)
+    try {
+        $archive = New-Object System.IO.Compression.ZipArchive($stream, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($f in @(Get-ChildItem -LiteralPath $base -Recurse -File | Sort-Object FullName)) {
+                $name = $f.FullName.Substring($base.Length + 1).Replace('\', '/')
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, $name, [System.IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+}
 $zip = Join-Path $dist "VideoDownloader-$ver.zip"
 $extZip = Join-Path $dist "VideoDownloader-extension-$ver.zip"
-[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
-[System.IO.Compression.ZipFile]::CreateFromDirectory($ext, $extZip)
+Write-ZipFromFolder $stage $zip
+Write-ZipFromFolder $ext $extZip
 Remove-Item -LiteralPath $stage, $ext -Recurse -Force
 
 $sums = foreach ($z in $zip, $extZip) { '{0}  {1}' -f (Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path -Leaf $z) }

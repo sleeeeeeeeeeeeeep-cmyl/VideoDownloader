@@ -12,6 +12,9 @@
   only yt-dlp and Deno are updated.
   From version 4.7 on, "video-downloader update" (Run box or any terminal) runs this same file, so the newest update
   steps are always the ones used. Set VD_REINSTALL=1 (or use "video-downloader reinstall") to reinstall anyway.
+  For automated tests (GitHub runs one after every release): VD_QUIET=1 never waits, opens nothing and ends with exit
+  code 1 if anything failed; VD_GITHUB_TOKEN is sent to GitHub's API (only there) so shared test machines aren't
+  turned away by GitHub's limit for anonymous requests. Neither is needed at home.
   Installs for your Windows account only; no administrator rights needed.
 #>
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Coloured text for the person watching the console window')]
@@ -22,6 +25,7 @@ param()
     $ProgressPreference = 'SilentlyContinue'      # (the progress bar makes downloads in Windows PowerShell very slow)
     $repo = 'sleeeeeeeeeeeeeep-cmyl/VideoDownloader'
     $work = $null
+    $quiet = [bool]$env:VD_QUIET
 
     # the version number inside an installed or downloaded VideoDownloader.ps1 ('' if none)
     function Get-ScriptVersion([string]$path) {
@@ -35,7 +39,7 @@ param()
         return [version]$t
     }
     function Wait-Close([int]$seconds) {
-        if ($env:VD_FROM_COMMAND) { return }      # (a terminal window stays open by itself)
+        if ($env:VD_FROM_COMMAND -or $quiet) { return }      # (a terminal window stays open by itself)
         Write-Host ''
         Write-Host "  This window closes by itself in $seconds seconds." -ForegroundColor DarkGray
         Start-Sleep -Seconds $seconds
@@ -45,6 +49,7 @@ param()
         Write-Host "  Video Downloader could not be installed: $why" -ForegroundColor Red
         Write-Host "  You can also install it by hand: https://github.com/$repo/releases/latest" -ForegroundColor DarkGray
         Write-Host '  (download VideoDownloader-x.y.zip, Extract All, double-click Setup.cmd)' -ForegroundColor DarkGray
+        if ($quiet) { exit 1 }
         try { Read-Host '  Press Enter to close' | Out-Null } catch { Start-Sleep -Seconds 30 }
     }
 
@@ -56,7 +61,9 @@ param()
         Write-Host ''
         Write-Host '  Video Downloader - finding the newest version...' -ForegroundColor Cyan
         $headers = @{ 'User-Agent' = 'VideoDownloader-Setup'; 'Accept' = 'application/vnd.github+json' }
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers -UseBasicParsing
+        $apiHeaders = $headers.Clone()
+        if ($env:VD_GITHUB_TOKEN) { $apiHeaders['Authorization'] = 'Bearer ' + $env:VD_GITHUB_TOKEN }
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $apiHeaders -UseBasicParsing
         $latest = ([string]$rel.tag_name).TrimStart('v', 'V')
         $installed = Join-Path $env:LOCALAPPDATA 'Programs\VideoDownloader\VideoDownloader.ps1'
         $have = Get-ScriptVersion $installed
@@ -116,7 +123,12 @@ param()
         if (-not $installer) { Write-SetupFailure 'the download has no installer in it.'; return }
 
         $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        & $ps -NoProfile -ExecutionPolicy Bypass -File $installer.FullName
+        if ($quiet) {
+            & $ps -NoProfile -ExecutionPolicy Bypass -File $installer.FullName -Quiet
+            if ($LASTEXITCODE) { Write-SetupFailure "Setup stopped with exit code $LASTEXITCODE." }
+        } else {
+            & $ps -NoProfile -ExecutionPolicy Bypass -File $installer.FullName
+        }
     } catch {
         Write-SetupFailure $_.Exception.Message
     } finally {

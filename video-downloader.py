@@ -45,7 +45,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-APP_VERSION = '4.7'
+APP_VERSION = '4.8'
 APP_NAME = 'Video Downloader'
 UPDATE_REPO = 'sleeeeeeeeeeeeeep-cmyl/VideoDownloader'
 PROJECT_URL = 'https://github.com/' + UPDATE_REPO
@@ -399,6 +399,7 @@ def default_settings():
         'SubtitleMode': 'off', 'SubtitleLangs': 'en', 'AutoSubtitles': False, 'SponsorBlock': 'off',
         'ClipAccurate': True, 'ShrinkQuality': 'balanced', 'PlaylistFolders': True,
         'Fragments': 4, 'SpeedLimit': 0, 'UseCookies': 'auto', 'CookieSource': 'firefox', 'KeepHistoryDays': 0,
+        'SignInOtherSites': False,
     }
 
 
@@ -439,6 +440,7 @@ SETTING_DEFS = [
     ('Network', 'SpeedLimit', 'Speed limit', 'choice', [(0, 'No limit'), (10, '10 MB/s'), (5, '5 MB/s'), (2, '2 MB/s'), (1, '1 MB/s')]),
     ('Network', 'UseCookies', 'Use your YouTube sign-in', 'choice', [('auto', 'Only when a video needs it (recommended)'), ('always', 'Always'), ('never', 'Never')]),
     ('Network', 'CookieSource', 'Where your sign-in comes from', 'choice', [('firefox', 'Firefox'), ('chrome', 'Google Chrome'), ('chromium', 'Chromium'), ('brave', 'Brave'), ('edge', 'Microsoft Edge'), ('opera', 'Opera'), ('vivaldi', 'Vivaldi'), ('file', 'A cookies.txt file (see the README)')]),
+    ('Network', 'SignInOtherSites', 'Also use it for other sites that ask for a sign-in', 'bool', None),
 ]
 
 
@@ -511,7 +513,157 @@ def resolve_link(u):
 
 
 def get_links(text):
-    return [u for u in (resolve_link(t) for t in (text or '').split()) if re.match(r'^https?://\S+$', u)]
+    """Every link in the text, each video once (the same video twice, or as youtu.be and youtube.com, is one download)."""
+    out, seen = [], set()
+    for t in (text or '').split():
+        u = resolve_link(t)
+        if re.match(r'^https?://\S+$', u) and video_key(u) not in seen:
+            seen.add(video_key(u))
+            out.append(u)
+    return out
+
+
+def clipboard_links(text):
+    """The links on the clipboard, but only when it holds nothing else (a copied paragraph that mentions a link is left alone)."""
+    text = (text or '').strip()
+    if not text or len(text) > 20000 or not all(re.match(r'^<?"?https?://\S+$', t) for t in text.split()):
+        return []
+    return get_links(text)
+
+
+# ---------- the same video, however its link is written
+_TRACKING = re.compile(r'^(utm_[a-z]+|si|igsh|igshid|feature|ref|ref_src|s|t|fbclid|gclid|share_id|is_from_webapp|sender_device|_r|_t|mibextid|rdid)(=|$)')
+
+
+def youtube_id(url):
+    if not is_youtube(url):
+        return None
+    for pattern in (r'[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)', r'^https?://(?:www\.)?youtu\.be/([A-Za-z0-9_-]{11})(?:[/?#]|$)',
+                    r'^https?://[^/]+/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:[/?#]|$)'):
+        m = re.search(pattern, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def video_key(url):
+    """'youtube:<id>' for YouTube; for other sites the address without www./m., a trailing / and share-tracking extras."""
+    vid = youtube_id(url)
+    if vid:
+        return 'youtube:' + vid
+    m = re.match(r'^https?://([^/?#]+)([^?#]*)(?:\?([^#]*))?', url or '')
+    if not m:
+        return url
+    host = re.sub(r'^(www|m|mobile)\.', '', m.group(1).lower())
+    keep = sorted(p for p in (m.group(3) or '').split('&') if p and not _TRACKING.match(p))
+    return host + m.group(2).rstrip('/') + ('?' + '&'.join(keep) if keep else '')
+
+
+def mode_family(mode):
+    """Downloads that end up as the same file: Video, Best quality and Editor-friendly all save 'Title [id]' in Videos."""
+    if mode in ('video', 'best', 'edit'):
+        return 'videos'
+    return mode if mode in ('phone', 'audio', 'shrink') else None
+
+
+def history_lines():
+    try:
+        with open(P.history, encoding='utf-8-sig') as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def find_previous(url, mode, lines):
+    """The newest finished download of this video (in a type that makes the same file) still on disk, or None."""
+    family = mode_family(mode)
+    if not family:
+        return None        # a clip can be another part; a playlist skips what you have by itself
+    key = video_key(url)
+    vid = key[8:] if key.startswith('youtube:') else ''
+    for line in reversed(lines):
+        if not re.search(r'"ok":\s*true', line) or (vid and vid not in line):
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or mode_family(str(e.get('mode'))) != family or video_key(str(e.get('url', ''))) != key:
+            continue
+        for f in e.get('files') or []:
+            if isinstance(f, str) and f and os.path.exists(f):
+                return {'url': url, 'title': str(e.get('title') or ''), 'file': f, 'time': str(e.get('time') or '')}
+    return None
+
+
+def waiting_set():
+    """'mode|video' for every download waiting or running now (two clips of one video are two downloads)."""
+    out = set()
+    for folder in (P.queue, P.running):
+        for name in (os.listdir(folder) if os.path.isdir(folder) else []):
+            if name.endswith('.job'):
+                j = read_json(os.path.join(folder, name), None)
+                if isinstance(j, dict) and j.get('Mode') != 'clip':
+                    out.add('{}|{}'.format(j.get('Mode'), video_key(str(j.get('Url', '')))))
+    return out
+
+
+def split_links(urls, mode, lines, waiting):
+    """For each link: ('new' | 'waiting' | 'have', what was found)."""
+    out = []
+    for u in urls:
+        if mode != 'clip' and '{}|{}'.format(mode, video_key(u)) in waiting:
+            out.append((u, 'waiting', None))
+            continue
+        prev = find_previous(u, mode, lines)
+        out.append((u, 'have' if prev else 'new', prev))
+    return out
+
+
+def format_when(t):
+    try:
+        d = datetime.datetime.fromisoformat(t[:19])
+    except (TypeError, ValueError):
+        return ''
+    return ' on {} {} {}'.format(d.day, d.strftime('%b'), d.year)
+
+
+def duplicate_question(items, total):
+    """The Yes/No/Cancel text for links you already have."""
+    have = [p for _, st, p in items if st == 'have']
+    fresh = sum(1 for _, st, _ in items if st == 'new')
+    if total == 1:
+        p = have[0]
+        return ('You already downloaded this{}:\n\n{}\n{}\n\nYes = show it\nNo = download it again (replaces that file)\n'
+                'Cancel = do nothing').format(format_when(p['time']), p['title'], p['file'])
+    names = ['  - {}{}'.format(p['title'] or os.path.basename(p['file']), format_when(p['time'])) for p in have[:6]]
+    if len(have) > 6:
+        names.append('  - and {} more'.format(len(have) - 6))
+    one = len(have) == 1
+    yes = 'Yes = skip {} and download the other {}'.format('it' if one else 'those', fresh) if fresh else 'Yes = skip them (shows the first one)'
+    return 'You already downloaded {} of these {}:\n\n{}\n\n{}\nNo = download {} again (replaces {})\nCancel = do nothing'.format(
+        len(have), total, '\n'.join(names), yes, 'it' if one else 'them', 'that file' if one else 'those files')
+
+
+def pick_links(items, again):
+    """[(url, again)] to add, in the order they were pasted."""
+    return [(u, st == 'have') for u, st, _ in items if st == 'new' or (st == 'have' and again)]
+
+
+def ask_tk(text, title):
+    """Yes/No/Cancel from outside the window (the browser's Download button): True, False or None. No display: None."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk()
+    except Exception:  # noqa: BLE001 - no Tk or no display
+        return 'nodisplay'
+    try:
+        r.withdraw()
+        r.attributes('-topmost', True)
+        return messagebox.askyesnocancel(title, text, parent=r)
+    finally:
+        r.destroy()
 
 
 def job_safe(job):
@@ -533,9 +685,11 @@ def job_safe(job):
     return True
 
 
-def add_job(url, mode, start=None, end=None, source='app'):
+def add_job(url, mode, start=None, end=None, source='app', *, again=False):
     P.ensure()
     job = {'Url': url, 'Mode': mode, 'Added': now_iso(), 'Source': source}
+    if again:
+        job['Again'] = True
     if mode == 'clip':
         job['Start'], job['End'] = int(start), int(end)
     if not job_safe(job):
@@ -733,6 +887,8 @@ def job_args(job, list_file, dir_override=None):
          '-P', out_dir, '-P', 'temp:' + job_temp(job), '--print-to-file', 'after_move:filepath', list_file]
     if float(s['SpeedLimit']) > 0:
         a += ['-r', '{}M'.format(s['SpeedLimit'])]
+    if job.get('Again') is True:
+        a.append('--force-overwrites')      # you chose "download it again" (yt-dlp would otherwise skip a file it has)
     if TOOLS.ffmpeg:
         a += ['--ffmpeg-location', os.path.dirname(TOOLS.ffmpeg)]
     if mode == 'video':
@@ -797,6 +953,13 @@ def cookie_args(source):
     return ['--cookies-from-browser', source]
 
 
+def sign_in_allowed(url):
+    """Your sign-in goes to YouTube only, unless you switched on 'Also use it for other sites' (yt-dlp sends each site only its own cookies)."""
+    if SETTINGS.get('UseCookies') == 'never':
+        return False
+    return is_youtube(url) or (bool(SETTINGS.get('SignInOtherSites')) and bool(re.match(r'^https?://', url or '')))
+
+
 def sign_in_source():
     """Where yt-dlp can get your YouTube sign-in from, or None."""
     src = SETTINGS.get('CookieSource', 'firefox')
@@ -817,7 +980,11 @@ def failure_kind(text):
     checks = [
         ('age', r'confirm your age|age.restricted|inappropriate for some users'),
         ('members', r"members.only|Join this channel|available to this channel's members"),
-        ('blocked', r'not a bot|try again later|HTTP Error 429|Too Many Requests|rate.limit'),
+        ('blocked', r'not a bot'),
+        # (other sites that want a sign-in; Instagram says "rate-limit reached or login required", which is not a block)
+        ('login', r'login required|log ?in (required|for access|to (view|watch|see|continue))|requires? (authentication|login|logging in|an account)|'
+                  r'only available (for|to) (registered|logged.in|signed.in) users|need to (log|sign) ?in|provide account credentials|NSFW tweet'),
+        ('blocked', r'try again later|HTTP Error 429|Too Many Requests|rate.limit'),
         ('intercepted', r'CERTIFICATE_VERIFY_FAILED|self.signed certificate|certificate verify failed'),
         ('offline', r'getaddrinfo failed|Failed to resolve|Name or service not known|Temporary failure in name resolution|No address associated|timed out|Connection (reset|aborted|refused)|Network is unreachable|No route to host|RemoteDisconnected|Connection broken|IncompleteRead|Read timed out|EOF occurred|SSL:|Unable to connect to proxy|Tunnel connection failed'),
         ('restricted', r'network administrator restrictions|Google Workspace administrator|Restricted Mode'),
@@ -838,6 +1005,12 @@ def failure_hint(kind, used_sign_in):
         return 'It is age-restricted. In Settings > Network, choose the browser you are signed in to YouTube with.'
     if kind == 'members':
         return 'It is members-only: it needs the sign-in of an account that is a member of the channel.'
+    if kind == 'login':
+        if used_sign_in:
+            return "This site only shows it to signed-in people, and your sign-in didn't work for it. Sign in to the site in the browser chosen in Settings > Network, then try again."
+        if not SETTINGS.get('SignInOtherSites'):
+            return 'This site only shows it to signed-in people. To let Video Downloader use your browser sign-in for it, switch on Settings > Network > "Also use it for other sites".'
+        return 'This site only shows it to signed-in people. Sign in to the site in the browser chosen in Settings > Network, then try again.'
     if kind == 'restricted':
         return "YouTube Restricted Mode is switched on for this network or account, and it hides this video. The downloader can't change that."
     return 'Try again later. If it keeps failing, click Help > "Check for updates now".'
@@ -1075,8 +1248,7 @@ def process_job(job):
     for d in (folder_for(mode), P.temp):
         os.makedirs(d, exist_ok=True)
     work = tempfile.mkdtemp(prefix='work-', dir=P.temp) if mode == 'shrink' else None
-    youtube = is_youtube(job['Url'])
-    source = sign_in_source() if (youtube and SETTINGS['UseCookies'] != 'never') else None
+    source = sign_in_source() if sign_in_allowed(job['Url']) else None
     use = source if SETTINGS['UseCookies'] == 'always' else None
     code, err, files, stopped = run_ytdlp(job, cookie_args(use), work)
     updated = False
@@ -1084,8 +1256,8 @@ def process_job(job):
         kind = failure_kind(err)
         if kind in ('offline', 'intercepted', 'blocked'):
             break
-        if source and not use and kind in ('age', 'members', 'other'):
-            say('Trying again signed in to YouTube...')
+        if source and not use and kind in ('age', 'members', 'login', 'other'):
+            say('Trying again signed in...' if kind == 'login' else 'Trying again signed in to YouTube...')
             use = source
         elif kind == 'other' and not updated:
             updated = True
@@ -1214,7 +1386,7 @@ def run_queue():
             elif result in ('network', 'blocked'):
                 net_fails += 1
                 minutes = 30 if result == 'blocked' else [1, 2, 5, 10, 15][min(net_fails, 5) - 1]
-                msg = ('YouTube is blocking downloads for a while' if result == 'blocked'
+                msg = (('YouTube' if is_youtube(job['Url']) else 'The site') + ' is blocking downloads for a while' if result == 'blocked'
                        else 'Waiting for the internet (or a network that isn\'t intercepting secure connections)')
                 say('{} - trying again in {} min.'.format(msg, minutes))
                 write_status(force=True, state='waiting', message=msg, nextTry=(datetime.datetime.now() + datetime.timedelta(minutes=minutes)).replace(microsecond=0).isoformat())
@@ -1231,15 +1403,21 @@ def run_queue():
 
 
 # ============================================================ terminal mode
-def terminal_download(urls, mode):
+def terminal_download(urls, mode, again=False):
     STATE.interactive = True
     P.ensure()
     init_tools()
     if not TOOLS.ytdlp:
         print('yt-dlp is not installed. Run install.sh from the Video Downloader download, or install yt-dlp yourself.')
         return 1
-    for u in urls:
-        add_job(u, mode, source='terminal')
+    items = split_links(urls, mode, history_lines(), waiting_set())
+    for u, st, prev in items:
+        if st == 'waiting':
+            print('Already waiting in the list, so left out: ' + u)
+        elif st == 'have' and not again:
+            print('Already downloaded{}: {}  (to download it again: video-downloader --again LINK)'.format(format_when(prev['time']), prev['file']))
+    for u, a in pick_links(items, again):
+        add_job(u, mode, source='terminal', again=a)
     if runner_active():
         print('Added to the queue: the background downloader is already running (open the window to watch it).')
         return 0
@@ -1833,7 +2011,9 @@ def run_window(auto_opened=False, open_settings=False):
 
     top = ttk.Frame(root, padding=(12, 10, 12, 4))
     top.pack(fill='x')
-    ttk.Label(top, text='Paste a video link (or several):').grid(row=0, column=0, sticky='w')
+    url_hint = 'Paste video links - YouTube or most other sites, one or many at once:'
+    url_label = ttk.Label(top, text=url_hint)
+    url_label.grid(row=0, column=0, sticky='w')
     upd = ttk.Button(top, text='')      # shown only when a new version is out
     link = ttk.Entry(top)
     link.grid(row=1, column=0, sticky='ew', pady=(4, 0))
@@ -1916,19 +2096,56 @@ def run_window(auto_opened=False, open_settings=False):
             set_status('Paste a link that starts with https:// first.', '#c01c28')
             return
         mode = next(m for m in MODES if MODE_NAMES[m] == mode_box.get())
-        for u in links:
-            add_job(u, mode)
+        items = split_links(links, mode, history_lines(), waiting_set())
+        have = [p for _, st, p in items if st == 'have']
+        again = False
+        if have:
+            answer = messagebox.askyesnocancel('Already downloaded', duplicate_question(items, len(links)), parent=root)
+            if answer is None:
+                return             # Cancel: the links stay in the box
+            again = answer is False
+            if answer and not any(st == 'new' for _, st, _ in items):
+                show_in_folder(have[0]['file'])
+        picked = pick_links(items, again)
+        for u, a in picked:
+            add_job(u, mode, again=a)
         link.delete(0, 'end')
-        try:
-            os.remove(P.paused)
-        except OSError:
-            pass
-        start_runner()
-        set_status('Added {} download(s).'.format(len(links)))
+        left_out = sum(1 for _, st, _ in items if st == 'waiting')
+        note = 'Added {} download(s).'.format(len(picked))
+        if left_out:
+            note += ' {} already in the list, so left out.'.format(left_out)
+        if picked:
+            try:
+                os.remove(P.paused)
+            except OSError:
+                pass
+            start_runner()
+        set_status(note)
         refresh()
 
     go.configure(command=start_downloads)
     link.bind('<Return>', start_downloads)
+
+    def paste_links(_e=None):
+        # a pasted list goes in as one line, links separated by spaces
+        try:
+            text = root.clipboard_get()
+        except tk.TclError:
+            return 'break'
+        try:
+            link.delete('sel.first', 'sel.last')
+        except tk.TclError:
+            pass
+        link.insert('insert', ' '.join(text.split()) + (' ' if '\n' in text.strip() else ''))
+        count_links()
+        return 'break'
+
+    def count_links(_e=None):
+        n = len(get_links(link.get()))
+        url_label.configure(text='{} links - press Download to add them all:'.format(n) if n > 1 else url_hint)
+
+    link.bind('<<Paste>>', paste_links)
+    link.bind('<KeyRelease>', count_links, add='+')
 
     def toggle_pause():
         touch()
@@ -2213,9 +2430,14 @@ def run_window(auto_opened=False, open_settings=False):
             clip = root.clipboard_get()
         except tk.TclError:
             return
-        found = get_links(clip)
-        if found and len(clip) < 4000:
+        if clip == ui.get('last_clip'):
+            return             # offered once: emptying the box doesn't bring it back
+        found = clipboard_links(clip)
+        if found:
+            ui['last_clip'] = clip
             link.insert(0, ' '.join(found))
+            link.select_range(0, 'end')
+            count_links()
     root.bind('<FocusIn>', offer_clipboard, add='+')
 
     # ---------- refresh every 0.7 s
@@ -2338,7 +2560,24 @@ def handle_uri(uri):
             open_window_detached()
         return 0
     _, mode, url, start, end = parsed
-    add_job(url, mode, start, end, source='button')
+    again = False
+    if mode != 'clip':
+        # pressed twice, or a video you already have: asked first
+        items = split_links([url], mode, history_lines(), waiting_set())
+        st, prev = items[0][1], items[0][2]
+        if st == 'waiting':
+            if SETTINGS.get('OpenAppOnDownload', True):
+                open_window_detached('--auto-opened')
+            return 0
+        if st == 'have':
+            answer = ask_tk(duplicate_question(items, 1), 'Already downloaded')
+            if answer is None:
+                return 0
+            if answer is True:
+                show_in_folder(prev['file'])
+                return 0
+            again = answer is False      # (no display to ask on: downloaded as before)
+    add_job(url, mode, start, end, source='button', again=again)
     try:
         os.remove(P.paused)
     except OSError:
@@ -2355,6 +2594,7 @@ def main(argv=None):
                                         '(reinstall: video-downloader reinstall)')
     ap.add_argument('urls', nargs='*', help='links to download in this terminal')
     ap.add_argument('--type', default='video', choices=[m for m in MODES if m != 'clip'], help='download type for links given here')
+    ap.add_argument('--again', action='store_true', help='download links given here again, even ones you already have')
     ap.add_argument('--uri', help='a ytdl:// link from the YouTube Download button')
     ap.add_argument('--app', action='store_true', help='open the window (the default)')
     ap.add_argument('--auto-opened', action='store_true', help=argparse.SUPPRESS)
@@ -2406,11 +2646,11 @@ def main(argv=None):
     if a.resume:
         return terminal_download([], 'video')
     if a.urls:
-        links = [u for u in (resolve_link(x) for x in a.urls) if re.match(r'^https?://\S+$', u)]
+        links = get_links(' '.join(a.urls))
         if not links:
             print('Those are not links. Give links that start with https://')
             return 2
-        return terminal_download(links, a.type)
+        return terminal_download(links, a.type, a.again)
     return run_window(auto_opened=a.auto_opened, open_settings=a.settings)
 
 

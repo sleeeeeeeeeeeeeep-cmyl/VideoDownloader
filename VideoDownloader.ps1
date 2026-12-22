@@ -1,5 +1,5 @@
 <#
-  Video Downloader 4.7
+  Video Downloader 4.8
   Download videos and audio from YouTube (and most other video sites) with yt-dlp.
 
     No arguments / -App    the Video Downloader window (paste links, watch progress, pause, settings)
@@ -22,7 +22,7 @@
 param([string]$Uri, [switch]$App, [switch]$AutoOpened, [switch]$RunQueue, [switch]$Settings, [switch]$Menu, [switch]$UpdateNow, [switch]$NetCheck,
       [switch]$History, [string]$HistoryTask, [string]$Path, [switch]$CheckApp, [switch]$UpdateApp, [switch]$ConnectionCheck)
 
-$AppVersion = '4.7'
+$AppVersion = '4.8'
 $UpdateRepo = 'sleeeeeeeeeeeeeep-cmyl/VideoDownloader'   # GitHub project: new versions are announced here
 
 # ============================== DEFAULT SETTINGS ==============================
@@ -78,6 +78,7 @@ $Defaults = [ordered]@{
     SpeedLimit        = 0           # MB/s, 0 = unlimited
     UseCookies        = 'auto'      # auto | always | never
     CookieSource      = 'file'      # file (an exported cookies.txt, kept encrypted) | firefox (read straight from Firefox)
+    SignInOtherSites  = $false      # also use that sign-in for other sites (Instagram, TikTok, X...) when they ask for one
     KeepHistoryDays   = 0           # forget finished downloads (and their log lines) after this many days; 0 = keep
 }
 # ================================================================================
@@ -501,6 +502,7 @@ function Get-JobArgumentList($job, [string]$listFile, [string]$dirOverride) {
            '-P', $dir, '-P', ('temp:' + (Get-JobTempDir $job)),
            '--print-to-file', 'after_move:filepath', $listFile)
     if ([double]$S.SpeedLimit -gt 0) { $a += @('-r', ('{0}M' -f $S.SpeedLimit)) }
+    if ($job.Again -eq $true) { $a += '--force-overwrites' }   # you chose "download it again"
     if ($script:FFmpeg) { $a += @('--ffmpeg-location', (Split-Path -Parent $script:FFmpeg)) }
 
     switch ($mode) {
@@ -618,9 +620,13 @@ function Invoke-YtDlp($job, [string]$listFile, [string]$dirOverride, [string]$co
 # What kind of failure was it? Decides what to try next and what to tell you.
 function Get-FailureKind {
     $t = ($script:LastErrors -join ' ')
+    # (other sites that want a sign-in; Instagram says "rate-limit reached or login required", which is not a block)
+    $loginPattern = 'login required|log ?in (required|for access|to (view|watch|see|continue))|requires? (authentication|login|logging in|an account)|only available (for|to) (registered|logged.in|signed.in) users|need to (log|sign) ?in|provide account credentials|NSFW tweet'
     if ($t -match "confirm your age|age.restricted|inappropriate for some users") { return 'age' }
     if ($t -match "members.only|Join this channel|available to this channel's members") { return 'members' }
-    if ($t -match "not a bot|try again later|HTTP Error 429|Too Many Requests|rate.limit") { return 'blocked' }
+    if ($t -match "not a bot") { return 'blocked' }
+    if ($t -match $loginPattern) { return 'login' }
+    if ($t -match "try again later|HTTP Error 429|Too Many Requests|rate.limit") { return 'blocked' }
     if ($t -match "CERTIFICATE_VERIFY_FAILED|self.signed certificate|certificate verify failed") { return 'intercepted' }
     if ($t -match "getaddrinfo failed|Failed to resolve|Name or service not known|No address associated|timed out|Connection (reset|aborted|refused)|Network is unreachable|No route to host|RemoteDisconnected|Connection broken|IncompleteRead|Read timed out|EOF occurred|SSL:|Unable to connect to proxy|Tunnel connection failed") { return 'offline' }
     if ($t -match "network administrator restrictions|Google Workspace administrator|Restricted Mode") { return 'restricted' }
@@ -633,6 +639,9 @@ function Get-FailureHint([string]$kind, [bool]$usedCookies) {
         'age'     { if ($usedCookies) { return "Your YouTube account isn't allowed to watch this one, or your saved sign-in is out of date (export a fresh cookies.txt, or sign in again in Firefox)." }
                     return 'It is age-restricted. See Help > "Age-restricted videos" to let the downloader use your YouTube sign-in.' }
         'members' { return "It is members-only: it needs the sign-in of an account that is a member of the channel." }
+        'login'   { if ($usedCookies) { return "This site only shows it to signed-in people, and your sign-in didn't work for it. Sign in to the site in Firefox (Settings > Network > Where your sign-in comes from > Firefox), then try again." }
+                    if (-not [bool]$S.SignInOtherSites) { return 'This site only shows it to signed-in people. To let Video Downloader use your browser sign-in for it, switch on Settings > Network > "Also use it for other sites" (easiest with sign-in from Firefox).' }
+                    return 'This site only shows it to signed-in people. Sign in to the site in Firefox and choose Firefox in Settings > Network, then try again.' }
         'restricted' { return "YouTube Restricted Mode is switched on for this network or account (set by whoever manages the Wi-Fi, a parental filter, or a school/work account), and it hides this video. The downloader can't change that." }
         default   { return 'Try again later. If it keeps failing, click Help > "Check for updates now".' }
     }
@@ -797,6 +806,11 @@ function Get-CookieArgumentList([string]$c) {
     return @('--cookies', $c)
 }
 function Test-YouTubeUrl([string]$u) { return $u -match '^https?://([A-Za-z0-9-]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)([/:?#]|$)' }
+# your sign-in goes to YouTube only, unless you switched on "Also use it for other sites" (yt-dlp then sends each site only its own cookies)
+function Test-SignInAllowed([string]$u) {
+    if ([string]$S.UseCookies -eq 'never') { return $false }
+    return (Test-YouTubeUrl $u) -or ([bool]$S.SignInOtherSites -and $u -match '^https?://')
+}
 # a path yt-dlp can use, or $null when there is no saved sign-in
 function Open-SignIn {
     if ([string]$S.CookieSource -eq 'firefox') { if (Test-FirefoxProfile) { return $FirefoxCookies } else { return $null } }
@@ -1084,7 +1098,7 @@ function Invoke-Job($job) {
     $workDir = $null
     if ($job.Mode -in 'shrink', 'phone') { $workDir = Join-Path $TempDir ('work-{0}' -f (Get-Random)); New-Item -ItemType Directory -Path $workDir | Out-Null }
 
-    $cookies = if ([string]$S.UseCookies -ne 'never' -and (Test-YouTubeUrl ([string]$job.Url))) { Open-SignIn } else { $null }
+    $cookies = if (Test-SignInAllowed ([string]$job.Url)) { Open-SignIn } else { $null }
     $first = if ([string]$S.UseCookies -eq 'always') { $cookies } else { $null }
     $usedCookies = [bool]$first
     $code = Invoke-YtDlp -job $job -listFile $listFile -dirOverride $workDir -cookieFile $first
@@ -1154,7 +1168,7 @@ function Invoke-Job($job) {
         } elseif ($kind -eq 'offline') {
             $msg = "The internet connection dropped or isn't fully working (Wi-Fi reconnecting, a sign-in page, or a VPN). Nothing is lost - it continues when you press Resume or start another download."
         } else {
-            $msg = 'YouTube is temporarily blocking downloads from your connection (too many downloads in a short time, or a VPN). Turn off any VPN, wait about an hour, then press Resume - your queue is saved.'
+            $msg = '{0} is temporarily blocking downloads from your connection (too many downloads in a short time, or a VPN). Turn off any VPN, wait about an hour, then press Resume - your queue is saved.' -f $(if (Test-YouTubeUrl ([string]$job.Url)) { 'YouTube' } else { 'The site' })
         }
         Say $msg Red
         Write-Status @{ state = $kind; message = $msg } -Force
@@ -1305,6 +1319,7 @@ $SettingDefs = @(
        Names = @{ 'auto' = 'Only when a video needs it (recommended)'; 'always' = 'Always'; 'never' = 'Never' } }
     @{ Tab = 'Network'; Key = 'CookieSource';  Label = 'Where your sign-in comes from'; Kind = 'choice'; Choices = @('file', 'firefox')
        Names = @{ 'file' = 'A cookies.txt file (see Help)'; 'firefox' = 'Firefox (just stay signed in to YouTube there)' } }
+    @{ Tab = 'Network'; Key = 'SignInOtherSites'; Label = 'Also use it for other sites that ask for a sign-in'; Kind = 'bool' }
 )
 
 # A settings.json edited by hand (or by another program) can't slip unexpected values into the downloads:
@@ -2408,12 +2423,163 @@ function Resolve-Link([string]$u) {
     }
     return $u
 }
+# every link in the text, each video once (the same video pasted twice, or as youtu.be and youtube.com, is one download)
 function Get-LinkList([string]$text) {
-    @($text -split '\s+' | Where-Object { $_ } | ForEach-Object { Resolve-Link $_ } | Where-Object { $_ -match '^https?://\S+$' })
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($t in ($text -split '\s+')) {
+        if (-not $t) { continue }
+        $u = Resolve-Link $t
+        if ($u -match '^https?://\S+$' -and $seen.Add((Get-VideoKey $u))) { $out.Add($u) }
+    }
+    return @($out)
+}
+# the links on the clipboard, but only when it holds nothing else (a copied paragraph that mentions a link is left alone)
+function Get-ClipboardLinkList([string]$text) {
+    $text = "$text".Trim()
+    if (-not $text -or $text.Length -gt 20000) { return @() }
+    foreach ($t in ($text -split '\s+')) { if ($t -notmatch '^<?"?https?://\S+$') { return @() } }
+    return @(Get-LinkList $text)
+}
+
+# ---------- the same video, however its link is written ----------
+function Get-YouTubeId([string]$u) {
+    if (-not (Test-YouTubeUrl $u)) { return $null }
+    if ($u -match '[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)') { return $Matches[1] }
+    if ($u -match '^https?://(?:www\.)?youtu\.be/([A-Za-z0-9_-]{11})(?:[/?#]|$)') { return $Matches[1] }
+    if ($u -match '^https?://[^/]+/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:[/?#]|$)') { return $Matches[1] }
+    return $null
+}
+# "youtube:<id>" for YouTube; for other sites the address without www./m., a trailing / and share-tracking extras
+function Get-VideoKey([string]$u) {
+    $id = Get-YouTubeId $u
+    if ($id) { return "youtube:$id" }
+    if ($u -notmatch '^https?://([^/?#]+)([^?#]*)(?:\?([^#]*))?') { return $u }
+    $hostName = $Matches[1].ToLowerInvariant() -replace '^(www|m|mobile)\.', ''
+    $path = $Matches[2].TrimEnd('/')
+    $query = [string]$Matches[3]
+    $keep = New-Object System.Collections.Generic.List[string]
+    foreach ($pair in ($query -split '&')) {
+        if ($pair -and $pair -notmatch '^(utm_[a-z]+|si|igsh|igshid|feature|ref|ref_src|s|t|fbclid|gclid|share_id|is_from_webapp|sender_device|_r|_t|mibextid|rdid)(=|$)') { $keep.Add($pair) }
+    }
+    $keep.Sort([StringComparer]::Ordinal)
+    return $hostName + $path + $(if ($keep.Count) { '?' + ($keep -join '&') } else { '' })
+}
+# downloads that end up as the same file: Video, Best quality and Editor-friendly all save "Title [id]" in Videos
+function Get-ModeFamily([string]$mode) {
+    if ($mode -in 'video', 'best', 'edit') { return 'videos' }
+    if ($mode -in 'phone', 'audio', 'shrink') { return $mode }
+    return $null
+}
+
+# history.jsonl as lines (the downloader may be adding to it at the same moment)
+function Read-HistoryFile {
+    if (-not (Test-Path -LiteralPath $HistFile)) { return @() }
+    try {
+        $fs = [System.IO.File]::Open($HistFile, 'Open', 'Read', 'ReadWrite')
+        try { $text = (New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
+        return @($text -split "`r?`n")
+    } catch { return @() }
+}
+# the newest finished download of this video (in a type that makes the same file) that is still on your PC, or $null
+function Find-PreviousDownload([string]$url, [string]$mode, [string[]]$lines) {
+    $family = Get-ModeFamily $mode
+    if (-not $family) { return $null }        # a clip can be another part; a playlist skips what you have by itself
+    $key = Get-VideoKey $url
+    $id = if ($key.StartsWith('youtube:')) { $key.Substring(8) } else { '' }
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        $l = $lines[$i]
+        if (-not $l -or $l -notmatch '"ok":\s*true' -or ($id -and -not $l.Contains($id))) { continue }
+        try { $e = $l | ConvertFrom-Json } catch { continue }
+        if ((Get-ModeFamily ([string]$e.mode)) -ne $family -or (Get-VideoKey ([string]$e.url)) -ne $key) { continue }
+        foreach ($f in @($e.files)) {
+            if ($f -and (Test-Path -LiteralPath ([string]$f))) {
+                return [pscustomobject]@{ url = $url; title = [string]$e.title; file = [string]$f; time = [string]$e.time }
+            }
+        }
+    }
+    return $null
+}
+# "mode|video" for every download waiting or running now (clips are left out: two clips of one video are two downloads)
+function Get-WaitingSet {
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($d in $QueueDir, $RunDir) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter '*.job' -File -ErrorAction SilentlyContinue)) {
+            $j = Read-JobFile $f.FullName
+            if ($j -and [string]$j.Mode -ne 'clip') { [void]$set.Add(([string]$j.Mode) + '|' + (Get-VideoKey ([string]$j.Url))) }
+        }
+    }
+    return , $set
+}
+# for each link: new, already waiting, or already downloaded (with what was found)
+function Split-Link([string[]]$urls, [string]$mode, [string[]]$lines, $waiting) {
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($u in $urls) {
+        if ($mode -ne 'clip' -and $waiting -and $waiting.Contains($mode + '|' + (Get-VideoKey $u))) { $out.Add([pscustomobject]@{ url = $u; state = 'waiting'; prev = $null }); continue }
+        $prev = Find-PreviousDownload -url $u -mode $mode -lines $lines
+        $out.Add([pscustomobject]@{ url = $u; state = $(if ($prev) { 'have' } else { 'new' }); prev = $prev })
+    }
+    return , $out
+}
+function Format-When([string]$time) {
+    try { return ' on ' + ([datetime]::Parse($time, [System.Globalization.CultureInfo]::InvariantCulture)).ToString('d MMM yyyy', [System.Globalization.CultureInfo]::InvariantCulture) } catch { return '' }
+}
+function Show-InFolder([string]$file) {
+    if ($file -and (Test-Path -LiteralPath $file)) { try { Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $file) } catch { Write-Debug $_ } }
+}
+# Yes / No / Cancel, in front of everything (also when it comes from the browser's Download button)
+function Show-Question([string]$text, [string]$title, $owner) {
+    if ($env:VIDEODOWNLOADER_TEST) { return 'Cancel' }   # automatic tests: no pop-ups
+    Add-Type -AssemblyName System.Windows.Forms
+    $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNoCancel; $icon = [System.Windows.Forms.MessageBoxIcon]::Question
+    if ($owner) { return [string][System.Windows.Forms.MessageBox]::Show([System.Windows.Forms.IWin32Window]$owner, $text, $title, $buttons, $icon) }
+    $o = New-Object System.Windows.Forms.Form
+    $o.TopMost = $true; $o.ShowInTaskbar = $false; $o.Opacity = 0
+    $o.StartPosition = 'CenterScreen'; $o.Size = [System.Drawing.Size]::new(1, 1)
+    $o.Show(); $o.Activate()
+    try { return [string][System.Windows.Forms.MessageBox]::Show([System.Windows.Forms.IWin32Window]$o, $text, $title, $buttons, $icon) } finally { $o.Close() }
+}
+# The links to add, in order: ones already waiting are left out, and for ones you already have you're asked
+# (show it / download again / cancel). Returns a list of @{ Url; Again }, or $null for Cancel.
+function Select-LinkToQueue([string[]]$urls, [string]$mode, $owner, [switch]$Console) {
+    $items = Split-Link -urls $urls -mode $mode -lines (Read-HistoryFile) -waiting (Get-WaitingSet)
+    $script:LeftOutWaiting = @($items | Where-Object { $_.state -eq 'waiting' }).Count
+    $have = @($items | Where-Object { $_.state -eq 'have' })
+    $fresh = @($items | Where-Object { $_.state -eq 'new' }).Count
+    $again = $false
+    if ($have.Count) {
+        $names = @($have | Select-Object -First 6 | ForEach-Object { '  - ' + $(if ($_.prev.title) { $_.prev.title } else { Split-Path -Leaf $_.prev.file }) + (Format-When $_.prev.time) })
+        if ($have.Count -gt 6) { $names += "  - and $($have.Count - 6) more" }
+        if ($Console) {
+            Say ("You already downloaded {0}:" -f $(if ($have.Count -eq 1) { 'this' } else { "$($have.Count) of these" })) Yellow
+            foreach ($n in $names) { Say $n Yellow }
+            $again = "$(Read-Host 'Download again (replaces the file)? Y = yes, Enter = skip')".Trim() -match '^(y|yes)$'
+        } else {
+            if ($urls.Count -eq 1) {
+                $p = $have[0].prev
+                $msg = "You already downloaded this{0}:`n`n{1}`n{2}`n`nYes = show it`nNo = download it again (replaces that file)`nCancel = do nothing" -f (Format-When $p.time), $p.title, $p.file
+            } else {
+                $yes = if ($fresh) { "Yes = skip {0} and download the other {1}" -f $(if ($have.Count -eq 1) { 'it' } else { 'those' }), $fresh } else { 'Yes = skip them (shows the first one)' }
+                $one = $have.Count -eq 1
+                $msg = "You already downloaded {0} of these {1}:`n`n{2}`n`n{3}`nNo = download {4} again (replaces {5})`nCancel = do nothing" -f $have.Count, $urls.Count, ($names -join "`n"), $yes, $(if ($one) { 'it' } else { 'them' }), $(if ($one) { 'that file' } else { 'those files' })
+            }
+            $a = Show-Question -text $msg -title 'Already downloaded' -owner $owner
+            if ($a -eq 'Cancel') { return $null }
+            $again = $a -eq 'No'
+            if (-not $again -and -not $fresh) { Show-InFolder $have[0].prev.file }
+        }
+    }
+    $out = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($it in $items) {
+        if ($it.state -eq 'new') { $out.Add(@{ Url = $it.url }) }
+        elseif ($it.state -eq 'have' -and $again) { $out.Add(@{ Url = $it.url; Again = $true }) }
+    }
+    return , $out
 }
 
 function Get-ShortUrl([string]$u) {
-    if ($u -match '[?&]v=([A-Za-z0-9_-]{11})') { return "YouTube video $($Matches[1])" }
+    $id = Get-YouTubeId $u
+    if ($id) { return "YouTube video $id" }
     if ($u -match '^https?://(www\.)?([^/]+)(/[^?#]*)?') { return $Matches[2] + $Matches[3] }
     return $u
 }
@@ -2504,7 +2670,7 @@ function Sync-AppView([switch]$Force) {
         $script:NowBar.Style = 'Continuous'; $script:NowBar.Value = 0
         $script:PauseBtn.Text = 'Resume'; $script:PauseBtn.Enabled = $true
         if ($st -and $st.state -in 'offline', 'blocked', 'intercepted' -and $st.message) {
-            $script:NowTitle.Text = switch ([string]$st.state) { 'offline' { 'Waiting for the internet' } 'intercepted' { 'Your network is blocking secure connections' } default { 'YouTube is blocking downloads for a while' } }
+            $script:NowTitle.Text = switch ([string]$st.state) { 'offline' { 'Waiting for the internet' } 'intercepted' { 'Your network is blocking secure connections' } default { if (Test-YouTubeUrl ([string]$st.url)) { 'YouTube is blocking downloads for a while' } else { 'The site is blocking downloads for a while' } } }
             $script:NowInfo.Text = if ($script:RetryIn) { "{0} waiting - trying again in {1}:{2:00} (or press Resume to try now)" -f $waiting, [int][math]::Floor($script:RetryIn.TotalMinutes), $script:RetryIn.Seconds } else { "$waiting waiting - trying again now..." }
             $script:StatusLine.Text = [string]$st.message
             $script:StatusLine.ForeColor = [System.Drawing.Color]::Firebrick
@@ -2618,8 +2784,14 @@ function Show-App {
     if (Test-Path -LiteralPath $ico) { try { $form.Icon = New-Object System.Drawing.Icon($ico) } catch { Write-Debug $_ } }
 
     # --- add downloads
-    $form.Controls.Add((Initialize-Control -type Label -x 14 -y 12 -w 500 -h 22 -text 'Paste a video link (several at once is fine):'))
+    $script:UrlHint = 'Paste video links - YouTube or most other sites, one or many at once:'
+    $script:UrlLabel = Initialize-Control -type Label -x 14 -y 12 -w 500 -h 22 -text $script:UrlHint
+    $form.Controls.Add($script:UrlLabel)
     $script:UrlBox = Initialize-Control -type TextBox -x 14 -y 38 -w 506 -h 27 -text '' -anchor 'Top, Left, Right'
+    # A one-line box keeps only the first line of a pasted list, so it is a "multi-line" box that turns line breaks into spaces
+    # (Enter still means Download: AcceptsReturn stays off)
+    $script:UrlBox.Multiline = $true; $script:UrlBox.WordWrap = $false; $script:UrlBox.AcceptsReturn = $false
+    $script:UrlBox.Height = 27
     $form.Controls.Add($script:UrlBox)
     $script:ModeBox = Initialize-Control -type ComboBox -x 528 -y 38 -w 178 -h 27 -text '' -anchor 'Top, Right'
     $script:ModeBox.DropDownStyle = 'DropDownList'
@@ -2701,9 +2873,15 @@ function Show-App {
             return
         }
         $mode = $AppModes[$script:ModeBox.SelectedIndex][0]
-        foreach ($u in $urls) { Add-Job @{ Mode = $mode; Url = $u } }
+        $pick = Select-LinkToQueue -urls $urls -mode $mode -owner $script:Form
+        if ($null -eq $pick) { return }          # Cancel: the links stay in the box
+        foreach ($j in $pick) { $j['Mode'] = $mode; Add-Job $j }
         $script:UrlBox.Text = ''
-        Invoke-Runner
+        $note = @()
+        if ($pick.Count -gt 1) { $note += "Added $($pick.Count) downloads." }
+        if ($script:LeftOutWaiting) { $note += "$($script:LeftOutWaiting) already in the list, so left out." }
+        if ($note) { $script:UrlLabel.Text = $note -join ' ' }
+        if ($pick.Count) { Invoke-Runner }
         Sync-AppView -Force
     })
     $script:ModeBox.Add_SelectedIndexChanged({
@@ -2805,19 +2983,36 @@ function Show-App {
             if (Test-Path -LiteralPath $r.file) { Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $r.file) }
             else { [void][System.Windows.Forms.MessageBox]::Show("The file isn't there any more (moved or deleted):`n$($r.file)", 'Video Downloader') }
         } elseif ($r.kind -eq 'failed') {
-            [void][System.Windows.Forms.MessageBox]::Show(("{0}`n`n{1}`n`nYouTube said:`n{2}" -f $r.text, $r.hint, $r.error), 'Why it failed', 'OK', 'Information')
+            [void][System.Windows.Forms.MessageBox]::Show(("{0}`n`n{1}`n`nThe site said:`n{2}" -f $r.text, $r.hint, $r.error), 'Why it failed', 'OK', 'Information')
         }
     })
     $script:List.Add_MouseDown({ $script:UserTouched = $true })
-    $script:UrlBox.Add_TextChanged({ if ($script:UrlBox.Focused) { $script:UserTouched = $true } })
+    $script:UrlBox.Add_TextChanged({
+        if ($script:UrlBox.Focused) { $script:UserTouched = $true }
+        $t = $script:UrlBox.Text
+        if ($t -match '[\r\n\t]') {      # a pasted list: one line, links separated by spaces
+            $script:UrlBox.Text = ($t -replace '\s+', ' ').Trim() + ' '
+            $script:UrlBox.SelectionStart = $script:UrlBox.Text.Length
+            return
+        }
+        $n = (Get-LinkList $t).Count
+        $script:UrlLabel.Text = if ($n -gt 1) { "$n links - press Download to add them all:" } else { $script:UrlHint }
+    })
+    $script:UrlBox.Add_KeyDown({
+        # a multi-line box has no Ctrl+A of its own
+        if ($_.Control -and $_.KeyCode -eq 'A') { $script:UrlBox.SelectAll(); $_.SuppressKeyPress = $true }
+    })
     $form.Add_Activated({
-        # a link on the clipboard is offered automatically
+        # links on the clipboard (one or a whole list) are offered automatically, once
         if ($script:UrlBox.Text) { return }
         try { $clip = [System.Windows.Forms.Clipboard]::GetText().Trim() } catch { $clip = '' }
-        if ($clip -match '^https?://\S+$' -and $clip -ne $script:LastClip) {
-            $script:LastClip = $clip
-            $script:UrlBox.Text = Resolve-Link $clip
-            $script:UrlBox.SelectAll()
+        if ($clip -and $clip -ne $script:LastClip) {
+            $links = Get-ClipboardLinkList $clip
+            if ($links.Count) {
+                $script:LastClip = $clip
+                $script:UrlBox.Text = $links -join ' '
+                $script:UrlBox.SelectAll()
+            }
         }
     })
 
@@ -2901,9 +3096,12 @@ if ($Uri) {
         $job = @{ Mode = 'clip'; Url = "https://www.youtube.com/watch?v=$($Matches[1])"; Start = [int]$Matches[2]; End = [int]$Matches[3] }
     }
     if (-not $job) { Show-ErrorBox "That download link wasn't understood, so nothing was downloaded:`n$Uri"; exit 1 }
-    Add-Job $job
-    Invoke-Runner
-    if ([bool]$S.OpenAppOnDownload) { Invoke-Hidden @('-App', '-AutoOpened') }   # (if the window is already open it just stays)
+    # pressed twice, or a video you already have: asked first (a clip is always a new download)
+    $pick = if ($job.Mode -eq 'clip') { @(@{ Url = $job.Url }) } else { Select-LinkToQueue -urls @($job.Url) -mode $job.Mode -owner $null }
+    if ($null -eq $pick) { exit 0 }
+    foreach ($p in $pick) { if ($p.Again) { $job['Again'] = $true }; Add-Job $job }
+    if ($pick.Count) { Invoke-Runner }
+    if (($pick.Count -or $script:LeftOutWaiting) -and [bool]$S.OpenAppOnDownload) { Invoke-Hidden @('-App', '-AutoOpened') }   # (if the window is already open it just stays)
     exit 0
 }
 
@@ -2945,11 +3143,13 @@ while ($true) {
     Write-Host ''
     $clip = ''
     try { $clip = "$(Get-Clipboard -Raw -ErrorAction SilentlyContinue)".Trim() } catch { Write-Debug $_ }
-    $hasClip = $clip -match '^https?://\S+$'
-    if ($hasClip) { Say "Link on your clipboard: $clip" DarkGray; $prompt = 'Paste link(s), press Enter to use the clipboard link, or Q to quit' }
+    $clipLinks = @(Get-ClipboardLinkList $clip)
+    $hasClip = $clipLinks.Count -gt 0
+    if ($clipLinks.Count -gt 1) { Say ("{0} links on your clipboard, starting with {1}" -f $clipLinks.Count, $clipLinks[0]) DarkGray; $prompt = 'Paste link(s), press Enter to use the clipboard links, or Q to quit' }
+    elseif ($hasClip) { Say "Link on your clipboard: $($clipLinks[0])" DarkGray; $prompt = 'Paste link(s), press Enter to use the clipboard link, or Q to quit' }
     else { $prompt = 'Paste link(s) - several at once is fine - or press Enter to quit' }
     $raw = Read-Host $prompt
-    if (-not $raw) { if ($hasClip) { $raw = $clip } else { break } }
+    if (-not $raw) { if ($hasClip) { $raw = $clipLinks -join ' ' } else { break } }
     if ($raw.Trim() -match '^(q|quit|exit)$') { break }
     if ($raw.Trim() -match '^[oO]$') { Open-Folder $VideoDir; continue }
     if ($raw.Trim() -match '^[uU]$') { Invoke-ToolUpdate; continue }
@@ -2975,12 +3175,16 @@ while ($true) {
         $end   = ConvertFrom-ClockText (Read-Host 'End time   (e.g. 2:05)')
         if ($null -eq $start -or $null -eq $end -or $end -le $start) { Say 'Times not understood - use m:ss or h:mm:ss, end after start.' Red; continue }
     }
-    foreach ($u in $urls) {
-        $j = @{ Mode = $mode; Url = $u }
+    $script:LeftOutWaiting = 0
+    $pick = if ($mode -eq 'clip') { @($urls | ForEach-Object { @{ Url = $_ } }) } else { Select-LinkToQueue -urls $urls -mode $mode -owner $null -Console }
+    if ($script:LeftOutWaiting) { Say ("{0} already waiting in the list, so left out." -f $script:LeftOutWaiting) DarkGray }
+    foreach ($j in $pick) {
+        $j['Mode'] = $mode
         if ($mode -eq 'clip') { $j.Start = [int][math]::Floor($start); $j.End = [int][math]::Ceiling($end) }
         Add-Job $j
     }
-    if ($urls.Count -gt 1) { Say ("Queued {0} links." -f $urls.Count) Green }
+    if (-not $pick.Count) { Say 'Nothing new to download.' DarkGray; continue }
+    if ($pick.Count -gt 1) { Say ("Queued {0} links." -f $pick.Count) Green }
     $null = Invoke-QueueHere
     if ($script:Failed.Count) { Say ("{0} failed this session - see above." -f $script:Failed.Count) Yellow }
 }

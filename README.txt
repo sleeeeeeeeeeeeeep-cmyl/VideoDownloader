@@ -19,7 +19,8 @@ UPDATE (keeps your settings, queue and history)
 
 USE
   - Click the red Download button under any YouTube video, or
-  - open "Video Downloader" from the Start menu and paste a link.
+  - open "Video Downloader" from the Start menu and paste one link or a whole
+    list (YouTube, Instagram, TikTok, X, Vimeo and most other video sites).
 
 HELP
   Click Help in the Video Downloader window: the guide, "Check for updates now"

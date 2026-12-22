@@ -1,5 +1,43 @@
 # Changelog
 
+## 4.8
+
+Already-downloaded check, lists of links, and other sites.
+
+- **Already downloaded?** Before adding a video you already have (and the file is still there), Video Downloader asks:
+  **Yes** shows it, **No** downloads it again (and really does: before, yt-dlp just said "has already been downloaded"
+  and kept the old file), **Cancel** does nothing. It knows the same video however the link is written (`youtu.be`,
+  `watch?v=`, Shorts, `?si=` share links, `www.`/`m.` and tracking extras on other sites). Video, Best quality and
+  Editor-friendly count as the same file, because they save the same name in Videos. Works from the window, the
+  YouTube Download button, the text version and the Linux terminal (`--again` to download anyway).
+- **Pressed Download twice?** A video that is already waiting or downloading in the same type isn't added a second time.
+- **Paste a whole list of links:** the link box used to keep only the first line of a pasted list (one per line, as
+  most apps copy them). Every link now goes in, the label counts them, and the same video pasted twice is added once.
+  A list of links on the clipboard is offered when you open the window, like a single link was. A copied paragraph
+  that only mentions a link is left alone, and a link you cleared from the box isn't offered again (Linux).
+- **Other sites (Instagram, TikTok, X, Vimeo, Twitch, Reddit, Facebook, ...):** the window now says they work (they
+  always did, through yt-dlp). New setting **Settings > Network > Also use it for other sites that ask for a
+  sign-in** (off by default): when a site only shows a video to signed-in people, it retries with your browser
+  sign-in. yt-dlp only ever sends a site its own cookies.
+- Fixed: Instagram's "rate-limit reached or login required" was taken for YouTube blocking you, so the download
+  stayed in the queue retrying every 30 minutes with a message about YouTube. Sites that want a sign-in now fail
+  straight away with an explanation of what to do. "YouTube is blocking downloads" says "The site" for other sites,
+  and "Why it failed" says "The site said" instead of "YouTube said".
+- Ctrl+A selects everything in the link box.
+
+Behind the scenes (from 4.7.1, which wasn't released on its own):
+
+- **Downloads unzip properly on Mac and Linux:** the release ZIPs stored their folders with `\` (a quirk of Windows
+  PowerShell 5.1), so some unzip tools made files literally named `VideoDownloader\files\Install.ps1`. They now use
+  `/` like every other ZIP; Windows reads both. `Tests.ps1` builds the ZIPs and checks this.
+- **Every release is installed for real right after it's published:** GitHub runs the Quick install lines from the
+  README on fresh Windows and Linux machines, and also installs the release before it and runs
+  `video-downloader update`, then checks the version, the command, the shortcuts, the YouTube button link and that
+  your data was kept. A red X on the Actions tab means the release doesn't install. You can re-run this any time:
+  Actions > Checks and release files > Run workflow.
+- `get.ps1` and `install.sh` accept two settings for those automated runs (`VD_QUIET`, `VD_GITHUB_TOKEN`); they are
+  never needed at home.
+
 ## 4.7
 
 One command updates everything, from any version.

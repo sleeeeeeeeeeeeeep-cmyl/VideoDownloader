@@ -105,6 +105,26 @@ Check 'the Linux app has the same version' {
     Expect $Matches[1] $ver
 }
 Check 'CHANGELOG.md describes this version' { (Read-Text 'CHANGELOG.md') -match ('(?m)^## ' + [regex]::Escape($ver) + '\s*$') }
+Check 'the release ZIPs use "/" in their paths (Mac and Linux unzip) and hold what Setup needs' {
+    $dist = Join-Path $root 'dist'
+    try {
+        & (Join-Path $root 'Build-Release.ps1') 6>$null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zips = @(Get-ChildItem -LiteralPath $dist -Filter '*.zip' -File)
+        if ($zips.Count -ne 2) { throw "expected 2 ZIPs in dist, found $($zips.Count)" }
+        foreach ($z in $zips) {
+            $a = [System.IO.Compression.ZipFile]::OpenRead($z.FullName)
+            try { $names = @($a.Entries | ForEach-Object { $_.FullName }) } finally { $a.Dispose() }
+            $bad = @($names | Where-Object { $_.Contains('\') })
+            if ($bad.Count) { throw "$($z.Name) stores '$($bad[0])' with a backslash" }
+            $need = if ($z.Name -eq "VideoDownloader-$ver.zip") {
+                'VideoDownloader/Setup.cmd', 'VideoDownloader/README.txt', 'VideoDownloader/files/Install.ps1', 'VideoDownloader/files/VideoDownloader.ps1', 'VideoDownloader/files/video-downloader.cmd'
+            } else { 'manifest.json', 'content.js', 'icon-128.png' }
+            foreach ($n in $need) { if ($names -notcontains $n) { throw "$($z.Name) is missing $n" } }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $dist 'SHA256SUMS.txt'))) { throw 'no SHA256SUMS.txt' }
+    } finally { Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 # ---------------------------------------------------------------- the button script
 Write-Host "`nYouTube button script"
@@ -257,6 +277,82 @@ Check 'finished downloads are forgotten after the chosen number of days, and Era
         $left = @(Get-ChildItem -LiteralPath $Base -File | ForEach-Object { $_.Name })
         Expect ($left -join ',') 'settings.json'
     } finally { Remove-Item -LiteralPath $Base -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Check 'a pasted list keeps every link, each video once (4.8)' {
+    $text = "https://youtu.be/dQw4w9WgXcQ?si=abc`r`nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ`nhttps://vimeo.com/1`thttps://www.instagram.com/reel/C1x2y3/?igsh=zz  https://instagram.com/reel/C1x2y3"
+    Expect ((Get-LinkList $text) -join ' ') 'https://youtu.be/dQw4w9WgXcQ?si=abc https://vimeo.com/1 https://www.instagram.com/reel/C1x2y3/?igsh=zz'
+}
+Check 'the clipboard is offered only when it holds just links (one or a whole list)' {
+    Expect (@(Get-ClipboardLinkList "https://youtu.be/dQw4w9WgXcQ`r`nhttps://vimeo.com/2`r`n").Count) 2
+    Expect (@(Get-ClipboardLinkList 'look at this https://vimeo.com/2').Count) 0
+    Expect (@(Get-ClipboardLinkList '').Count) 0
+}
+Check 'the same video is recognised however its link is written' {
+    foreach ($u in 'https://youtu.be/dQw4w9WgXcQ?si=x', 'https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=30s', 'https://www.youtube.com/shorts/dQw4w9WgXcQ', 'https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD1') {
+        Expect (Get-VideoKey $u) 'youtube:dQw4w9WgXcQ'
+    }
+    Expect (Get-VideoKey 'https://www.tiktok.com/@a/video/123?is_from_webapp=1&_r=1') (Get-VideoKey 'https://tiktok.com/@a/video/123')
+    if ((Get-VideoKey 'https://vimeo.com/1') -eq (Get-VideoKey 'https://vimeo.com/2')) { throw 'two videos looked the same' }
+    if ((Get-VideoKey 'https://example.com/watch?id=1') -eq (Get-VideoKey 'https://example.com/watch?id=2')) { throw 'the query can be the video' }
+    if (Get-YouTubeId 'https://evilyoutube.com/watch?v=dQw4w9WgXcQ') { throw 'not YouTube' }
+    Expect (Get-ShortUrl 'https://youtu.be/dQw4w9WgXcQ') 'YouTube video dQw4w9WgXcQ'
+}
+Check 'already downloaded: found while the file is still there, in a type that makes the same file' {
+    $Base = Join-Path ([System.IO.Path]::GetTempPath()) ('vd-dup-' + [guid]::NewGuid().ToString('N'))
+    $QueueDir = Join-Path $Base 'queue'; $RunDir = Join-Path $QueueDir 'running'
+    New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
+    try {
+        $f = Join-Path $Base 'Never Gonna [dQw4w9WgXcQ].mp4'; Set-Content -LiteralPath $f -Value 'x'
+        $fj = $f.Replace('\', '\\')
+        $lines = @(
+            '{"ok":false,"url":"https://vimeo.com/9","mode":"video","title":"Broken","time":"2026-12-01T10:00:00"}',
+            ('{"ok":true,"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","mode":"video","title":"Never Gonna","files":["' + $fj + '"],"time":"2026-12-06T10:00:00"}'),
+            ('{"ok": true, "url": "https://vimeo.com/7", "mode": "audio", "title": "From Linux", "files": ["' + $fj + '"], "time": "2026-12-07T10:00:00"}'))
+        $p = Find-PreviousDownload -url 'https://youtu.be/dQw4w9WgXcQ' -mode 'best' -lines $lines
+        if (-not $p) { throw 'not found' }
+        Expect $p.title 'Never Gonna'; Expect $p.file $f
+        if (Find-PreviousDownload -url 'https://youtu.be/dQw4w9WgXcQ' -mode 'audio' -lines $lines) { throw 'audio is a different file' }
+        if (Find-PreviousDownload -url 'https://youtu.be/dQw4w9WgXcQ' -mode 'clip' -lines $lines) { throw 'a clip is always new' }
+        if (Find-PreviousDownload -url 'https://vimeo.com/9' -mode 'video' -lines $lines) { throw 'a failed download is not a download' }
+        if (-not (Find-PreviousDownload -url 'https://vimeo.com/7/' -mode 'audio' -lines $lines)) { throw 'Linux-style history lines too' }
+        Expect (Format-When '2026-12-06T10:00:00') ' on 6 Dec 2026'
+        # waiting downloads are left out, and with a pop-up answered Cancel nothing is added
+        $HistFile = Join-Path $Base 'history.jsonl'; [System.IO.File]::WriteAllLines($HistFile, [string[]]$lines)
+        Set-Content -LiteralPath (Join-Path $QueueDir '1.job') -Value '{"Mode":"video","Url":"https://vimeo.com/5"}'
+        $r = Select-LinkToQueue -urls @('https://vimeo.com/5', 'https://vimeo.com/6') -mode 'video' -owner $null
+        Expect (($r | ForEach-Object { $_.Url }) -join ' ') 'https://vimeo.com/6'
+        Expect $script:LeftOutWaiting 1
+        $env:VIDEODOWNLOADER_TEST = '1'
+        if ($null -ne (Select-LinkToQueue -urls @('https://youtu.be/dQw4w9WgXcQ', 'https://vimeo.com/6') -mode 'video' -owner $null)) { throw 'Cancel should add nothing' }
+        Remove-Item -LiteralPath $f
+        Expect ((Select-LinkToQueue -urls @('https://youtu.be/dQw4w9WgXcQ') -mode 'video' -owner $null) | ForEach-Object { $_.Url }) 'https://youtu.be/dQw4w9WgXcQ'
+    } finally { Remove-Item -LiteralPath $Base -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check '"download it again" really downloads again' {
+    $script:S = @{ VideoCodec = 'av1'; MaxFps = 0; Container = 'mp4'; Fragments = 4; SpeedLimit = 0 }
+    $script:TempDir = 'T'
+    if (@(Get-JobArgumentList -job @{ Mode = 'video'; Url = 'https://x'; JobFile = 'a.job' } -listFile 'l' -dirOverride '') -contains '--force-overwrites') { throw 'only when asked' }
+    if (@(Get-JobArgumentList -job @{ Mode = 'video'; Url = 'https://x'; JobFile = 'a.job'; Again = $true } -listFile 'l' -dirOverride '') -notcontains '--force-overwrites') { throw 'missing' }
+}
+Check 'other sites: a sign-in request is explained, not treated as YouTube blocking you' {
+    $cases = @{ 'ERROR: [Instagram] C1x: Requested content is not available, rate-limit reached or login required. Use --cookies, --cookies-from-browser' = 'login'
+                'ERROR: [TikTok] 7: This post may not be comfortable for some audiences. Log in for access' = 'login'
+                "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication." = 'blocked'
+                'ERROR: Unable to download webpage: HTTP Error 429: Too Many Requests' = 'blocked'
+                'ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users.' = 'age' }
+    foreach ($k in $cases.Keys) { $script:LastErrors = @($k); Expect (Get-FailureKind) $cases[$k] }
+    $script:S = @{ UseCookies = 'auto'; SignInOtherSites = $false }
+    if ((Get-FailureHint -kind 'login' -usedCookies $false) -notmatch 'Also use it for other sites') { throw 'the hint should name the setting' }
+}
+Check 'your sign-in goes to other sites only when you switch that on' {
+    $script:S = @{ UseCookies = 'auto' }
+    if (-not (Test-SignInAllowed 'https://youtu.be/x')) { throw 'YouTube' }
+    if (Test-SignInAllowed 'https://www.instagram.com/reel/x') { throw 'off by default' }
+    $script:S = @{ UseCookies = 'auto'; SignInOtherSites = $true }
+    if (-not (Test-SignInAllowed 'https://www.instagram.com/reel/x')) { throw 'switched on' }
+    $script:S = @{ UseCookies = 'never'; SignInOtherSites = $true }
+    if (Test-SignInAllowed 'https://youtu.be/x') { throw 'never means never' }
 }
 
 # ---------------------------------------------------------------- Windows-only: privacy and security features

@@ -81,6 +81,11 @@ Prefer to download a file instead? See [Install](#install) below.
   menu next to it offers every type of download.
 - **Eight download types**: Video, Phone, Best quality, Editor-friendly, Audio only, Clip (just part of a video),
   Whole playlist and Shrink. See [Download types](#download-types).
+- **YouTube and most other video sites**: Instagram, TikTok, X, Vimeo, Twitch, Reddit, Facebook and
+  [over a thousand more](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). See [Other sites](#other-sites).
+- **Paste a whole list of links at once**, one per line or separated by spaces.
+- **Knows what you already have**: asks before downloading a video you already downloaded, and never adds the same
+  video to the queue twice.
 - **A queue that never loses anything**: click as many videos as you like. They download one after another, survive a
   restart, and wait patiently when the internet drops, then carry on by themselves.
 - **Pause and resume**: half-finished downloads continue where they stopped.
@@ -206,6 +211,7 @@ Or use the terminal:
 video-downloader                                   # open the window
 video-downloader https://youtu.be/...              # download as Video
 video-downloader --type audio LINK [LINK...]       # also: phone, best, edit, playlist, shrink
+video-downloader --again LINK                      # download it again, even if you already have it
 video-downloader --resume                          # continue paused or waiting downloads
 video-downloader update                            # update Video Downloader, yt-dlp and Deno
 video-downloader reinstall                         # install the newest version again (repairs it)
@@ -310,10 +316,23 @@ itself after a few seconds; click anywhere in it to keep it open. (Both can be t
 
 Open **Video Downloader** from the Start menu.
 
-1. Paste one or more links into the box at the top. Links from YouTube and most other video sites work, and Google or
-   YouTube redirect links are unwrapped automatically. If you copied a link before opening the window, it's already
-   filled in.
+1. Paste one or more links into the box at the top: one link, or a whole list (one per line, or separated by
+   spaces). The label above the box counts them. Links from YouTube and [most other video sites](#other-sites) work,
+   and Google or YouTube redirect links are unwrapped automatically. If you copied links before opening the window,
+   they're already filled in.
 2. Pick a type and click **Download**.
+
+**Already downloaded?** If you already downloaded a video and the file is still there, Video Downloader asks first:
+**Yes** shows the file, **No** downloads it again (replacing that file), **Cancel** does nothing. With several links,
+**Yes** skips the ones you have and downloads the rest. The same happens with the YouTube button and the text
+version. It recognises the same video however the link is written (`youtu.be`, `watch?v=`, Shorts, share links with
+`?si=`). Video, Best quality and Editor-friendly count as the same file (they save the same name in Videos); Phone,
+Audio only and Shrink are separate. Clips and Whole playlist are never asked about (a playlist skips what you have by
+itself). It goes by the list of finished downloads, so on Windows, after **Clear finished** or **Erase my download
+history**, it starts afresh.
+
+A video that is already waiting or downloading in the same type isn't added a second time (for example when the
+YouTube button was clicked twice).
 
 The window shows:
 
@@ -333,6 +352,21 @@ The window shows:
   connections, nothing is lost: the download goes back into the queue and is retried automatically after 1, 2, 5, 10
   and then every 15 minutes (every 30 minutes while YouTube is blocking). Press **Resume** to try straight away.
 - After a restart, waiting downloads continue as soon as you open the window (unless you had pressed Pause).
+
+### Other sites
+
+Video Downloader uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), which works with YouTube and
+[over a thousand other sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md): Instagram, TikTok,
+X (Twitter), Vimeo, Twitch, Reddit, Facebook, Dailymotion, SoundCloud, Bilibili and many more. Paste the link of the
+post or video into the window and download it like a YouTube video. (The Download button is only on YouTube.)
+
+- Some sites only show a video to signed-in people (often Instagram, and age-restricted TikTok or X posts). The
+  download then fails with "This site only shows it to signed-in people". To let Video Downloader use your browser
+  sign-in for those sites, switch on **Settings > Network > Also use it for other sites that ask for a sign-in**. It's
+  easiest with **Where your sign-in comes from: Firefox**: just stay signed in to the site there. (A cookies.txt file
+  only works for a site if it holds that site's cookies.) yt-dlp only ever sends a site its own cookies.
+- Phone, Audio only and Shrink work on other sites too. Whole playlist works where the site has playlists.
+- If a site stops working, run `video-downloader update`: yt-dlp fixes sites all the time.
 
 ## Download types
 
@@ -385,7 +419,7 @@ Settings > Phone lets you pick 480p (smallest), 720p (recommended) or 1080p (sha
 ## Age-restricted and members-only videos
 
 YouTube only shows these to signed-in accounts, so Video Downloader needs your YouTube sign-in for them. It's only used
-when a video won't download without it (you can change that in Settings > Network), and only ever sent to YouTube.
+when a video won't download without it (you can change that in Settings > Network), and only ever sent to YouTube (unless you switch on [sign-in for other sites](#other-sites)).
 
 ### If you use Firefox (easiest)
 
@@ -520,6 +554,7 @@ Open **Settings** in the window (or from the button's menu). Changes apply to th
 | Speed limit | No limit | 10, 5, 2 or 1 MB/s |
 | Use your YouTube sign-in | Only when a video needs it | Or always, or never |
 | Where your sign-in comes from | A cookies.txt file | Or Firefox |
+| Also use it for other sites that ask for a sign-in | Off | Your sign-in is only used for YouTube unless this is on. See [Other sites](#other-sites) |
 
 **Reset to defaults** in the Settings window puts everything back. Settings are stored in `settings.json` in the
 data folder.
@@ -601,10 +636,11 @@ Double-click the red line. Common reasons:
 | The video is private, removed or not available | Nothing to fix: the video is gone or private. |
 | It is age-restricted | Set up your [YouTube sign-in](#age-restricted-and-members-only-videos). |
 | It is members-only | It needs the sign-in of an account that is a member of the channel. |
+| This site only shows it to signed-in people | Instagram, TikTok, X and others: see [Other sites](#other-sites). |
 | YouTube Restricted Mode is switched on | Your network, a parental filter or a school/work account hides the video. The app can't change that. |
 | Try again later | Usually YouTube changed something. Run `video-downloader update` (or click **Help > Check for updates now**), then try again. |
 
-**"Waiting for the internet" or "YouTube is blocking downloads for a while".**
+**"Waiting for the internet", or "YouTube (or the site) is blocking downloads for a while".**
 Your downloads are safe in the queue and retry by themselves. Turn off any VPN and check your Wi-Fi. YouTube's block
 usually lifts within an hour.
 
@@ -640,8 +676,9 @@ the window) and the error message. Never paste your cookies.txt.
 - **Nothing about you is sent anywhere.** The app only talks to the video site you download from, to winget (to update
   its helpers) and to GitHub: once a day for the newest version number (turn it off in Settings > General), and when
   you click update. No analytics, no accounts.
-- **Your optional YouTube sign-in is encrypted** with Windows DPAPI, tied to your Windows account, and only ever used
-  for YouTube addresses. yt-dlp gets a short-lived copy in a private folder that is deleted straight after. With the
+- **Your optional YouTube sign-in is encrypted** with Windows DPAPI, tied to your Windows account, and only used for
+  YouTube addresses, unless you switch on *Also use it for other sites* (then yt-dlp still only sends each site its own
+  cookies). yt-dlp gets a short-lived copy in a private folder that is deleted straight after. With the
   Firefox option, yt-dlp reads the sign-in from Firefox only when needed and nothing is saved.
 - **Links from web pages can't do anything unexpected.** `ytdl://` links only ever carry a download type and a YouTube
   video ID; anything else is refused and logged.
@@ -794,6 +831,8 @@ and the helper programs yt-dlp, FFmpeg and Deno (in Settings > Apps; other progr
 - every script parses, is plain ASCII, and has **no PSScriptAnalyzer findings at all** (errors, warnings or
   information);
 - the version numbers agree and the changelog covers this version;
+- the release ZIPs build, hold every file Setup needs, and use `/` in their paths (so they unzip properly on Mac and
+  Linux too);
 - the button only runs on YouTube, asks for no permissions and makes no network requests;
 - the app's logic works: the download-link checks, YouTube address matching, argument quoting, version comparison,
   clip times and watch-history matching;
@@ -808,6 +847,12 @@ writes small files), it checks the `ytdl://` link checks, the options given to y
 failure detection and the signed-in retry, pausing and waiting for the internet, the Phone conversion to H.264/AAC,
 installing and uninstalling, refusing unsafe archives and wrong checksums in "Update now", and that the window opens.
 Run them with `python3 tests_linux.py` (use `xvfb-run -a python3 tests_linux.py` to include the window).
+
+After every release, GitHub also **installs it for real** on fresh Windows and Linux machines: once with the Quick
+install lines exactly as they appear at the top of this README, and once by installing the release before it and
+running `video-downloader update`. It then checks the installed version, the `video-downloader` command, the
+shortcuts or menu entry, the `ytdl://` link the button uses, and (for the update) that the data folder was kept. To
+run this again at any time: **Actions** > **Checks and release files** > **Run workflow**.
 
 ### Making a new version
 
@@ -825,6 +870,11 @@ Run them with `python3 tests_linux.py` (use `xvfb-run -a python3 tests_linux.py`
    `VideoDownloader-linux-x.y.tar.gz`, the extension ZIP and `SHA256SUMS.txt` and attaches them (watch the
    **Actions** tab). From then on, the Quick install lines, `video-downloader update` and "Update now" all install the
    new version.
+5. Keep watching the **Actions** tab for a few more minutes: the **Windows install / update** and **Linux install /
+   update** jobs install the new release the way people will. All green means it installs and updates correctly. A
+   red X means it doesn't: click it to see which step failed. Then edit the release and tick **Set as a
+   pre-release**, so installs and updates go back to the version before it, fix the problem, and publish the fix as
+   a new version (for example 4.7.2).
 
 ## Please use responsibly
 

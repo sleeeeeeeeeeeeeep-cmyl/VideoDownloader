@@ -49,6 +49,8 @@ FAKE_YTDLP = textwrap.dedent(r'''
         print('ERROR: [youtube] abc: Private video. Sign in if you have been granted access'); sys.exit(1)
     if 'offline' in url:
         print('ERROR: Unable to download: <urlopen error [Errno -3] Temporary failure in name resolution>'); sys.exit(1)
+    if 'needslogin' in url and not signed_in:
+        print('ERROR: [Instagram] C1x: Requested content is not available, rate-limit reached or login required. Use --cookies, --cookies-from-browser'); sys.exit(1)
     if 'agegate' in url and not signed_in:
         print('ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users.'); sys.exit(1)
     steps = 40 if 'slow' in url else 3
@@ -154,6 +156,48 @@ class Links(unittest.TestCase):
         self.assertTrue(vd.is_youtube('https://music.youtube.com/watch?v=x'))
         self.assertFalse(vd.is_youtube('https://youtube.com.evil.example/watch'))
 
+    def test_a_pasted_list_keeps_every_link_each_video_once(self):
+        text = ('https://youtu.be/dQw4w9WgXcQ?si=abc\r\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\nhttps://vimeo.com/1\t'
+                'https://www.instagram.com/reel/C1x2y3/?igsh=zz  https://instagram.com/reel/C1x2y3')
+        self.assertEqual(vd.get_links(text), ['https://youtu.be/dQw4w9WgXcQ?si=abc', 'https://vimeo.com/1', 'https://www.instagram.com/reel/C1x2y3/?igsh=zz'])
+        self.assertEqual(len(vd.clipboard_links('https://youtu.be/dQw4w9WgXcQ\r\nhttps://vimeo.com/2\r\n')), 2)
+        self.assertEqual(vd.clipboard_links('look at this https://vimeo.com/2'), [])
+
+    def test_the_same_video_however_the_link_is_written(self):
+        for u in ('https://youtu.be/dQw4w9WgXcQ?si=x', 'https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=30s',
+                  'https://www.youtube.com/shorts/dQw4w9WgXcQ', 'https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD1'):
+            self.assertEqual(vd.video_key(u), 'youtube:dQw4w9WgXcQ', u)
+        self.assertEqual(vd.video_key('https://www.tiktok.com/@a/video/123?is_from_webapp=1&_r=1'), vd.video_key('https://tiktok.com/@a/video/123'))
+        self.assertNotEqual(vd.video_key('https://vimeo.com/1'), vd.video_key('https://vimeo.com/2'))
+        self.assertNotEqual(vd.video_key('https://example.com/watch?id=1'), vd.video_key('https://example.com/watch?id=2'))
+        self.assertIsNone(vd.youtube_id('https://evilyoutube.com/watch?v=dQw4w9WgXcQ'))
+
+    def test_already_downloaded_is_found_while_the_file_is_there(self):
+        d = tempfile.mkdtemp(prefix='vd-dup-')
+        try:
+            f = os.path.join(d, 'Never Gonna [dQw4w9WgXcQ].mp4')
+            open(f, 'w').close()
+            lines = [json.dumps({'ok': False, 'url': 'https://vimeo.com/9', 'mode': 'video', 'title': 'Broken'}),
+                     json.dumps({'ok': True, 'url': 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'mode': 'video', 'title': 'Never Gonna',
+                                 'files': [f], 'time': '2026-12-06T10:00:00'}),
+                     json.dumps({'ok': True, 'url': 'https://vimeo.com/7', 'mode': 'audio', 'files': [f]}, separators=(',', ':'))]
+            p = vd.find_previous('https://youtu.be/dQw4w9WgXcQ', 'best', lines)
+            self.assertEqual((p['title'], p['file']), ('Never Gonna', f))
+            self.assertIsNone(vd.find_previous('https://youtu.be/dQw4w9WgXcQ', 'audio', lines))
+            self.assertIsNone(vd.find_previous('https://youtu.be/dQw4w9WgXcQ', 'clip', lines))
+            self.assertIsNone(vd.find_previous('https://vimeo.com/9', 'video', lines))
+            self.assertIsNotNone(vd.find_previous('https://vimeo.com/7/', 'audio', lines), 'Windows-style lines too')
+            self.assertEqual(vd.format_when('2026-12-06T10:00:00'), ' on 6 Dec 2026')
+            items = vd.split_links(['https://vimeo.com/5', 'https://youtu.be/dQw4w9WgXcQ', 'https://vimeo.com/6'], 'video', lines, {'video|vimeo.com/5'})
+            self.assertEqual([st for _, st, _ in items], ['waiting', 'have', 'new'])
+            self.assertIn('Yes = skip it and download the other 1', vd.duplicate_question(items, 3))
+            self.assertEqual(vd.pick_links(items, False), [('https://vimeo.com/6', False)])
+            self.assertEqual(vd.pick_links(items, True), [('https://youtu.be/dQw4w9WgXcQ', True), ('https://vimeo.com/6', False)])
+            os.remove(f)
+            self.assertIsNone(vd.find_previous('https://youtu.be/dQw4w9WgXcQ', 'video', lines))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_clock_and_versions(self):
         self.assertEqual(vd.parse_clock('1:02:03'), 3723)
         self.assertEqual(vd.parse_clock('90'), 90)
@@ -248,6 +292,9 @@ class Failures(unittest.TestCase):
         self.assertEqual(vd.failure_kind('Private video'), 'gone')
         self.assertEqual(vd.failure_kind('Join this channel to get access to members-only content'), 'members')
         self.assertEqual(vd.failure_kind('something new'), 'other')
+        self.assertEqual(vd.failure_kind('[Instagram] x: Requested content is not available, rate-limit reached or login required. Use --cookies'), 'login')
+        self.assertEqual(vd.failure_kind('[TikTok] 7: This post may not be comfortable for some audiences. Log in for access'), 'login')
+        self.assertEqual(vd.failure_kind("Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication"), 'blocked')
 
 
 class SafeSettings(unittest.TestCase):
@@ -387,6 +434,35 @@ class EndToEnd(TempHome):
         calls = self.calls()
         self.assertNotIn('--cookies', calls[0])
         self.assertIn('--cookies-from-browser firefox', calls[1])
+
+    def test_sign_in_for_other_sites_only_when_switched_on(self):
+        r = self.run_app('https://www.instagram.com/reel/needslogin/', timeout=25)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        h = self.history()
+        self.assertEqual(h[-1]['kind'], 'login', h)          # explained, not "YouTube is blocking" and retried for ever
+        self.assertIn('Also use it for other sites', h[-1]['hint'])
+        self.assertNotIn('--cookies', self.calls()[-1])
+        with open(os.path.join(self.data, 'settings.json')) as f:
+            s = json.load(f)
+        s['SignInOtherSites'] = True
+        with open(os.path.join(self.data, 'settings.json'), 'w') as f:
+            json.dump(s, f)
+        self.run_app('https://www.instagram.com/reel/needslogin/', timeout=25)
+        self.assertTrue(self.history()[-1]['ok'], self.history())
+        self.assertIn('--cookies-from-browser firefox', self.calls()[-1])
+
+    def test_already_downloaded_is_skipped_unless_asked_again(self):
+        self.run_app('--type', 'audio', 'https://youtu.be/dQw4w9WgXcQ')
+        self.assertEqual(len(self.calls()), 1)
+        r = self.run_app('--type', 'audio', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=x')
+        self.assertIn('Already downloaded', r.stdout)
+        self.assertEqual(len(self.calls()), 1, 'yt-dlp should not have run again')
+        self.run_app('--type', 'video', 'https://youtu.be/dQw4w9WgXcQ')          # another type is another file
+        self.assertEqual(len(self.calls()), 2)
+        self.run_app('--again', '--type', 'audio', 'https://youtu.be/dQw4w9WgXcQ')
+        self.assertEqual(len(self.calls()), 3)
+        self.assertIn('--force-overwrites', self.calls()[-1])
+        self.assertNotIn('--force-overwrites', self.calls()[0])
 
     def test_offline_waits_and_keeps_the_job(self):
         p = subprocess.Popen([sys.executable, APP, 'https://youtu.be/offline'], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
